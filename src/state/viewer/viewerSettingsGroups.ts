@@ -33,6 +33,7 @@ export const VIEWER_SECTION_KEYS = {
   culling: keys(
     'fpsLimit',
     'cullMoved',
+    'cullPages',
     'freezeCull',
     'newMeshletCap',
     'protectDist',

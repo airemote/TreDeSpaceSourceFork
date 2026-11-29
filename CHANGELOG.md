@@ -6,6 +6,16 @@ version at release time. See CLAUDE.md for the rule.
 
 Entries from before the stable pilot (0.26.1) have been removed.
 
+- **2026.11.29** (>0.26.10):
+  New experimental setting, off by default: Settings → Culling → *Shared
+  cull pages* (DESIGN.md "Cull pages"). With it on, models loaded afterwards
+  share a few large cull-page buffers and are culled with one GPU dispatch
+  per page instead of one per model, so a plant split into hundreds of files
+  no longer pays a serialized dispatch per file and pass. Measured on an
+  RX 7900 XTX with 900 models / 103 M triangles: culling from 12–13 ms to
+  under 0.5 ms per frame, a still frame from 19.6 to 6.9 ms of GPU time;
+  small scenes get faster too. Off, every model keeps its own buffers and
+  dispatch as before. The picture is the same either way (pixel-diffed).
 - **2026.11.27** (>0.26.9):
   SQL Table filters: each column filter has an operator, shown as a bare
   symbol that becomes a button on hover. Text columns now default to

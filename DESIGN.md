@@ -220,6 +220,41 @@ own. Key facts, kept here so the port history isn't lost:
   kept. The measure snap has a pipeline pair per width. `ensureLayout` runs
   at frame start and is a no-op unless the path changed; a rebuilt list
   starts empty with its count slots zeroed.
+- **Cull pages** (2026-11-29, `cullPages.ts`, `pagedCull.ts`). Both cull
+  passes run as ONE dispatch per cull page instead of one per model. Every
+  WebGPU dispatch is its own synchronization scope, and the per-model
+  dispatches write storage, so Dawn put a barrier between each: 900 models ×
+  ~40 workgroups ran one after another on a mostly idle GPU. Cost followed the
+  model count, not the geometry (RX 7900 XTX: 250 small models culled 22×
+  slower than 9 large ones of the same meshlet count). Measured in isolation,
+  900 small dispatches took ~2 ms whether their buffers were shared or each
+  had its own, and 0.09 ms as one dispatch — so per-model buffers alone (see
+  review item 4.2) were not worth building. A page holds the cull-side data
+  of many models: cull record, meshlet info, visibility, both cull lists,
+  sort candidates and state, item states and colour-group colours. A model
+  owns an aligned region in each (64-meshlet units, so every offset meets the
+  256-byte binding alignment). Per-model bind sites take a region as a plain
+  `GPUBufferBinding`, sized to the model's exact counts — the per-model
+  shaders bound-check on the binding length. The paged shader reads a
+  thread's model from the page's chunk table (one word per unit) and its
+  bases from the model table (`ModelEntry`, mirroring the live gizmo matrix
+  of the model's uniform). Indices written to the lists stay model-local, so
+  drawing, pick, outline and snap are unchanged. Pages open lazily at 64 k
+  meshlets and double up to 1 M (a larger model gets an exact page); freed
+  spans are reused and an empty page is released. The pages' list entry size
+  follows the draw path, re-synced at every model build — the path known at
+  device init predates the options. **Off by default** (Settings → Culling →
+  *Shared cull pages*, `cullPages`), as a full fallback: off, every model gets
+  a *private* page — its own buffers sized to it, every region at offset 0 —
+  and its own cull dispatch, the pre-pages layout through the same code. The
+  setting applies to models loaded after the change; shared and private pages
+  mix safely (the paged cull covers shared pages, the per-model loop the
+  rest). Adapters below 13 storage buffers per stage always get private
+  pages. Measured on 103 M triangles / 900 models:
+  cull 1 + 2 from 12–13 ms to 0.4–0.5 ms, the still frame from 19.6 to
+  6.9 ms of GPU time; one Huldra set (10 models) from 0.18 to 0.03 ms.
+  Cost: page slack — at 2.4 M meshlets the pages hold ~3 M slots (~110 MB
+  above the regions in use).
 - **Cone culling, orthographic** (2026-11-19). Orthographic uses
   meshoptimizer's orthographic form `dot(forward, axis) >= cutoff`; the
   perspective, apex-free form `dot(c - eye, axis) >= cutoff·|c - eye| + r` is
@@ -1991,6 +2026,10 @@ section is the only record of that review that is kept.
 - **4.2** Per-model cull dispatches share the read-write `countsBuf`, so they
   serialize. Not to be re-proposed: per-model count buffers lose the single
   clear and stats copy, and one flat dispatch needs shared arenas (no bindless).
+  *Update 2026-11-29:* the shared-arena route was built as **cull pages**
+  (above), on measured need — at 900 models the per-model dispatches were
+  ~65% of the frame. Per-model count buffers stay declined: measured, they
+  remove ~5% of the cost; the dispatch count is what serializes.
 - **4.3** No render bundles; `cpuMs` stays under 4 ms. Re-open if `cpuMs`
   tracks the number of live models — then bundles per (model set, pipeline,
   sample count), after checking that a bundle encoder takes

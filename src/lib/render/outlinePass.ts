@@ -42,15 +42,16 @@ interface OutlineOptions {
 }
 
 /** A model's buffers the outline list build reads and writes (renderer
- *  buildModelResources → createListBind). */
+ *  buildModelResources → createListBind); the cull-side records are the
+ *  model's cull-page regions, bound as given. */
 export interface OutlineListBuffers {
-  meshletCull: GPUBuffer;
+  meshletCull: GPUBufferBinding;
   records: GPUBuffer;
   counts: GPUBuffer;
   countOffset: number;
-  vis: GPUBuffer;
-  meshletInfo: GPUBuffer;
-  itemState: GPUBuffer;
+  vis: GPUBufferBinding;
+  meshletInfo: GPUBufferBinding;
+  itemState: GPUBufferBinding;
   modelUni: GPUBuffer;
 }
 
@@ -252,12 +253,12 @@ export class OutlinePass {
       label: 'outlineListBind',
       layout: this.listBGL,
       entries: [
-        { binding: 0, resource: { buffer: b.meshletCull } },
+        { binding: 0, resource: b.meshletCull },
         { binding: 1, resource: { buffer: b.records } },
         { binding: 2, resource: { buffer: b.counts, offset: b.countOffset, size: LIST_ARGS_BYTES } },
-        { binding: 3, resource: { buffer: b.vis } },
-        { binding: 4, resource: { buffer: b.meshletInfo } },
-        { binding: 5, resource: { buffer: b.itemState } },
+        { binding: 3, resource: b.vis },
+        { binding: 4, resource: b.meshletInfo },
+        { binding: 5, resource: b.itemState },
         { binding: 6, resource: { buffer: b.modelUni } },
       ],
     });

@@ -66,8 +66,22 @@ struct CullParams {
 
 @group(0) @binding(0) var<storage, read> meshlets: array<u32>;
 
+// The thread's model: base offsets of its records in the bound arrays, its
+// draw-count slot word, sort-state base and live gizmo-drag transform. All 0 /
+// identity on the per-model path (each binding is the model's own region);
+// the paged path (one dispatch per cull page) reads them from the model table
+// (enter() below). Every array access goes through these bases.
+var<private> g_mbase: u32;  // first meshlet slot
+var<private> g_ibase: u32;  // first item state
+var<private> g_cbase: u32;  // first colour-group colour
+var<private> g_cword: u32;  // this pass's count-slot word
+var<private> g_sbase: u32;  // first sort-state word
+var<private> g_live: bool;
+var<private> g_global: mat4x4f;
+const NO_THREAD = 0xffffffffu;
+
 fn load_meshlet(i: u32) -> MeshletCull {
-  let o = i * MESHLET_WORDS;
+  let o = (g_mbase + i) * MESHLET_WORDS;
   var m: MeshletCull;
   m.center = vec3f(bitcast<f32>(meshlets[o]), bitcast<f32>(meshlets[o + 1u]), bitcast<f32>(meshlets[o + 2u]));
   m.radius = bitcast<f32>(meshlets[o + 3u]);
@@ -98,14 +112,16 @@ struct ItemStateCull {
 };
 @group(0) @binding(5) var<storage, read> item_states_cull: array<ItemStateCull>;
 @group(0) @binding(6) var<storage, read> transforms_cull: array<mat4x4f>;
-// same per-model uniform the render shaders bind: live gizmo-drag matrix
-// applied to SELECTED items (info.y = active) — mirrors the mesh shader
-struct ModelUniCull {
-  info: vec4u,
-  global: mat4x4f,
-};
-@group(0) @binding(7) var<uniform> model_uni_cull: ModelUniCull;
 @group(1) @binding(0) var<uniform> params: CullParams;
+
+// A meshlet's item state and colour-group colour (model-relative indices in
+// meshlet_info, rebased onto the bound arrays).
+fn item_state(i: u32) -> ItemStateCull {
+  return item_states_cull[g_ibase + info_words[(g_mbase + i) * 8u + 7u]];
+}
+fn cg_color(i: u32) -> vec4f {
+  return cg_colors_cull[g_cbase + info_words[(g_mbase + i) * 8u + 3u]];
+}
 
 // Sorted blend list inputs: cooked colour-group colours (baked alpha), the
 // candidate list [meshlet, bucket] pairs and the sort state — SORT_BUCKETS
@@ -120,10 +136,10 @@ const SORT_BUCKETS = ${SORT_BUCKETS}u;
 // wins, else a colour override's alpha, else the baked colour-group alpha.
 // (Effective opacity 0 never gets here — item_hidden culls it first.)
 fn meshlet_transparent(i: u32) -> bool {
-  let st = item_states_cull[info_words[i * 8u + 7u]];
+  let st = item_state(i);
   if ((st.flags & 64u) != 0u) { return ((st.flags >> 25u) & 127u) < 100u; }
   if ((st.flags & 16u) != 0u) { return ((st.color >> 24u) & 255u) < 255u; }
-  return cg_colors_cull[info_words[i * 8u + 3u]].w < 1.0;
+  return cg_color(i).w < 1.0;
 }
 
 // Depth bucket of the (transformed) bounding-sphere centre: bucket 0 is the
@@ -144,10 +160,10 @@ fn sort_bucket(center: vec3f) -> u32 {
 
 fn emit_transparent(m: MeshletCull, i: u32) {
   let b = sort_bucket(m.center);
-  let c = atomicAdd(&sort_state[SORT_BUCKETS], 1u);
-  cand[c * 2u] = i;
-  cand[c * 2u + 1u] = b;
-  atomicAdd(&sort_state[b], 1u);
+  let c = atomicAdd(&sort_state[g_sbase + SORT_BUCKETS], 1u);
+  cand[(g_mbase + c) * 2u] = i;
+  cand[(g_mbase + c) * 2u + 1u] = b;
+  atomicAdd(&sort_state[g_sbase + b], 1u);
 }
 
 fn emit(m: MeshletCull, i: u32) {
@@ -167,19 +183,18 @@ fn emit(m: MeshletCull, i: u32) {
 // (withOpacityOverride). Mirrors isEffectivelyHidden (dbState.ts) and the
 // snap shader's is_invisible.
 fn item_hidden(i: u32) -> bool {
-  let st = item_states_cull[info_words[i * 8u + 7u]];
+  let st = item_state(i);
   if ((st.flags & 1u) != 0u) { return true; }
   if ((st.flags & 64u) != 0u) { return ((st.flags >> 25u) & 127u) == 0u; }
   return (st.flags & 16u) != 0u && ((st.color >> 24u) & 255u) == 0u;
 }
 
 fn item_transform(i: u32) -> u32 {
-  return item_states_cull[info_words[i * 8u + 7u]].tidx;
+  return item_state(i).tidx;
 }
 
 fn item_live(i: u32) -> bool {
-  return model_uni_cull.info.y == 1u &&
-    (item_states_cull[info_words[i * 8u + 7u]].flags & 4u) != 0u;
+  return g_live && (item_state(i).flags & 4u) != 0u;
 }
 
 // mirror of the fragment clip (native cull.slang does the same): meshlets
@@ -327,10 +342,10 @@ fn frustum_cone_visible(m: MeshletCull, skip_cone: bool) -> bool {
 // stamped by thread 0 each dispatch — the block is cleared every frame).
 const CULL_EMIT_MDI = /* wgsl */ `
 @group(0) @binding(1) var<storage, read_write> records: array<u32>;
-@group(0) @binding(2) var<storage, read_write> draw_count: atomic<u32>;
+@group(0) @binding(2) var<storage, read_write> counts: array<atomic<u32>>;
 
 fn emit_opaque(m: MeshletCull, i: u32) {
-  let slot = atomicAdd(&draw_count, 1u) * 5u;
+  let slot = (g_mbase + atomicAdd(&counts[g_cword], 1u)) * 5u;
   records[slot + 0u] = m.index_count;
   records[slot + 1u] = 1u;
   records[slot + 2u] = m.first_index;
@@ -340,34 +355,93 @@ fn emit_opaque(m: MeshletCull, i: u32) {
   // (the sorted transparent records draw two instances per meshlet)
   records[slot + 4u] = i * 2u;
 }
+
+fn stamp_args(i: u32) {}
 `;
 
 const CULL_EMIT_VP = /* wgsl */ `
-struct DrawArgs {
-  vertex_count: u32,
-  instance_count: atomic<u32>,
-  first_vertex: u32,
-  first_instance: u32,
-};
+// counts[g_cword ..] is the model's drawIndirect args block
+// [vertexCount, instanceCount, firstVertex, firstInstance]
 @group(0) @binding(1) var<storage, read_write> vis_list: array<u32>;
-@group(0) @binding(2) var<storage, read_write> args: DrawArgs;
+@group(0) @binding(2) var<storage, read_write> counts: array<atomic<u32>>;
 
 fn emit_opaque(m: MeshletCull, i: u32) {
-  vis_list[atomicAdd(&args.instance_count, 1u)] = i;
+  vis_list[g_mbase + atomicAdd(&counts[g_cword + 1u], 1u)] = i;
 }
 
-fn stamp_args(gid: vec3u) {
-  if (gid.x == 0u) { args.vertex_count = 372u; }
+// the model's first meshlet stamps its vertex count (the block is cleared
+// every frame)
+fn stamp_args(i: u32) {
+  if (i == 0u) { atomicStore(&counts[g_cword], 372u); }
+}
+`;
+
+// How a thread finds its model and its model-local meshlet index i
+// (NO_THREAD = nothing to do). Per-model path: one dispatch per model over
+// its own regions; the live transform comes from the model's uniform.
+const CULL_ENTER_MODEL = /* wgsl */ `
+// same per-model uniform the render shaders bind: live gizmo-drag matrix
+// applied to SELECTED items (info.y = active) — mirrors the mesh shader
+struct ModelUniCull {
+  info: vec4u,
+  global: mat4x4f,
+};
+@group(0) @binding(7) var<uniform> model_uni_cull: ModelUniCull;
+
+fn enter(gid: vec3u, nwg: vec3u) -> u32 {
+  if (gid.x >= arrayLength(&meshlets) / MESHLET_WORDS) { return NO_THREAD; }
+  g_live = model_uni_cull.info.y == 1u;
+  g_global = model_uni_cull.global;
+  return gid.x;
+}
+`;
+
+// Paged path: one dispatch per cull page over its every meshlet slot (2D
+// when the page has more units than one dimension allows). The page's chunk
+// table names the owning model slot of each 64-meshlet unit; the model table
+// holds that slot's bases (cullPages.ts ModelEntry).
+const cullEnterPaged = (pass2: boolean): string => /* wgsl */ `
+struct ModelEntry {
+  meshlet_base: u32,
+  meshlet_count: u32,
+  item_base: u32,
+  color_base: u32,
+  count_word1: u32,
+  count_word2: u32,
+  sort_base: u32,
+  live: u32,
+  global: mat4x4f,
+};
+@group(0) @binding(7) var<storage, read> model_table: array<ModelEntry>;
+@group(0) @binding(11) var<storage, read> chunk_table: array<u32>;
+
+fn enter(gid: vec3u, nwg: vec3u) -> u32 {
+  let slot = gid.x + gid.y * nwg.x * 64u;
+  let unit = slot / 64u;
+  if (unit >= arrayLength(&chunk_table)) { return NO_THREAD; }
+  let owner = chunk_table[unit];
+  if (owner == NO_THREAD) { return NO_THREAD; }
+  let e = model_table[owner];
+  let i = slot - e.meshlet_base;
+  if (i >= e.meshlet_count) { return NO_THREAD; }
+  g_mbase = e.meshlet_base;
+  g_ibase = e.item_base;
+  g_cbase = e.color_base;
+  g_cword = ${pass2 ? 'e.count_word2' : 'e.count_word1'};
+  g_sbase = e.sort_base;
+  g_live = e.live == 1u;
+  g_global = e.global;
+  return i;
 }
 `;
 
 const CULL1_MAIN = /* wgsl */ `
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  STAMP
-  let i = gid.x;
-  if (i >= arrayLength(&meshlets) / MESHLET_WORDS) { return; }
-  if (vis[i] != VIS_DRAWN) { return; }
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let i = enter(gid, nwg);
+  if (i == NO_THREAD) { return; }
+  stamp_args(i);
+  if (vis[g_mbase + i] != VIS_DRAWN) { return; }
   if (item_hidden(i)) { return; }
   var m = load_meshlet(i);
   // committed / animated item transform: move the bounding sphere (and, when
@@ -387,7 +461,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // live gizmo-drag preview on top (selected items only, like the VS)
   let live = item_live(i);
   if (live) {
-    m.center = (model_uni_cull.global * vec4f(m.center, 1.0)).xyz;
+    m.center = (g_global * vec4f(m.center, 1.0)).xyz;
     moved = true;
   }
   if (clip_culled(m.center, m.radius)) { return; }
@@ -478,12 +552,12 @@ fn occlusion_visible(m: MeshletCull) -> bool {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  STAMP
-  let i = gid.x;
-  if (i >= arrayLength(&meshlets) / MESHLET_WORDS) { return; }
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let i = enter(gid, nwg);
+  if (i == NO_THREAD) { return; }
+  stamp_args(i);
   if (item_hidden(i)) {
-    vis[i] = 0u;
+    vis[g_mbase + i] = 0u;
     return;
   }
   var m = load_meshlet(i);
@@ -501,11 +575,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
   let live = item_live(i);
   if (live) {
-    m.center = (model_uni_cull.global * vec4f(m.center, 1.0)).xyz;
+    m.center = (g_global * vec4f(m.center, 1.0)).xyz;
     moved = true;
   }
   if (clip_culled(m.center, m.radius)) {
-    vis[i] = 0u;
+    vis[g_mbase + i] = 0u;
     return;
   }
   // moved meshlets skip the HZB test. With cull_moved on, a RIGID transform
@@ -515,21 +589,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // and non-rigid (scaled) slots keep the old skip.
   let in_view = frustum_cone_visible(m, moved);
   let visible = in_view && (moved || occlusion_visible(m));
-  var drawn = vis[i] == VIS_DRAWN; // already drawn in pass 1, never charged again
+  var drawn = vis[g_mbase + i] == VIS_DRAWN; // already drawn in pass 1, never charged again
   if (visible && !drawn) { drawn = emit_new(m, i); }
   // a meshlet the budget turned away stays "not yet drawn", so the next frame
   // retests it against a HZB that now holds what DID get drawn — most of the
   // backlog is genuinely occluded by then instead of arriving all at once
-  vis[i] = select(select(0u, VIS_IN_VIEW, in_view), VIS_DRAWN, visible && drawn);
+  vis[g_mbase + i] = select(select(0u, VIS_IN_VIEW, in_view), VIS_DRAWN, visible && drawn);
 }
 `;
 
-/** Cull shader for (pass, emit-mode). vp=true emits a visible-meshlet list +
- * drawIndirect args (core WebGPU, no MDI); vp=false emits MDI draw records. */
-export function cullWgsl(pass2: boolean, vp: boolean): string {
+/** Cull shader for (pass, emit-mode, dispatch shape). vp=true emits a
+ * visible-meshlet list + drawIndirect args (core WebGPU, no MDI); vp=false
+ * emits MDI draw records. paged=true culls a whole cull page per dispatch
+ * (cullPages.ts), else one model per dispatch over its own regions. */
+export function cullWgsl(pass2: boolean, vp: boolean, paged = false): string {
   const emit = vp ? CULL_EMIT_VP : CULL_EMIT_MDI;
+  const enter = paged ? cullEnterPaged(pass2) : CULL_ENTER_MODEL;
   const body = pass2 ? CULL2_BODY : CULL1_MAIN;
-  return (CULL_COMMON + emit + body).replaceAll('STAMP', vp ? 'stamp_args(gid);' : '');
+  return CULL_COMMON + emit + enter + body;
 }
 
 /** Outline draw list (outlinePass.ts): one thread per meshlet, emits the
@@ -572,6 +649,9 @@ struct OutlineListParams {
   pad: u32,
 };
 @group(1) @binding(0) var<uniform> olp: OutlineListParams;
+// the emit's model bases: the outline list binds the model's own regions
+var<private> g_mbase: u32;
+var<private> g_cword: u32;
 ${emit}
 fn load_slim(i: u32) -> MeshletCull {
   let o = i * MESHLET_WORDS;
@@ -580,7 +660,7 @@ fn load_slim(i: u32) -> MeshletCull {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  STAMP
+  stamp_args(gid.x);
   let i = gid.x;
   if (i >= arrayLength(&meshlets) / MESHLET_WORDS) { return; }
   if (olp.use_vis == 1u && vis[i] != 1u) { return; }
@@ -591,7 +671,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (!(sel || hov)) { return; }
   emit_opaque(load_slim(i), i);
 }
-`.replaceAll('STAMP', vp ? 'stamp_args(gid);' : '');
+`;
 }
 
 /** Sorted blend list, step 1 (one workgroup per model, after cull 2): turn

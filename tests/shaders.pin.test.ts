@@ -35,6 +35,7 @@ describe('shader text pins', () => {
     for (const pass2 of [false, true]) {
       for (const vp of [false, true]) {
         hashes[`cullWgsl(${pass2},${vp})`] = sha(cullWgsl(pass2, vp));
+        hashes[`cullWgsl(${pass2},${vp},paged)`] = sha(cullWgsl(pass2, vp, true));
       }
     }
     hashes['sortScanWgsl()'] = sha(sortScanWgsl());

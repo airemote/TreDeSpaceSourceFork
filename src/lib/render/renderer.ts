@@ -66,6 +66,7 @@ function hasBakedAlpha(cgColors: Float32Array): boolean {
 import type { GizmoFace } from '../overlay/ViewGizmo';
 import { trackDeviceAllocations } from './allocationTracker';
 import { CameraController } from './camera';
+import { CullPages } from './cullPages';
 import { isMobileDevice } from './device';
 import {
   type DrawPath,
@@ -102,6 +103,7 @@ import {
   modelBytesOf,
 } from './modelLayout';
 import { OutlinePass } from './outlinePass';
+import { PagedCull } from './pagedCull';
 import { PanoPass } from './panoPass';
 import { PointsLayer } from './pointsLayer';
 import {
@@ -445,6 +447,12 @@ export class Renderer {
   private paramsBuf!: GPUBuffer;
   private postParamsBuf!: GPUBuffer;
   private countsBuf!: GPUBuffer;
+  /** Cull-side model data, a region per model (cullPages.ts). */
+  private cullPages!: CullPages;
+  /** One cull dispatch per shared page instead of per model (pagedCull.ts);
+   *  null when the device cannot bind it — every model then gets a private
+   *  page and the per-model cull, whatever `options.cullPages` says. */
+  private pagedCull: PagedCull | null = null;
   private cull1ParamsBind!: GPUBindGroup;
   private cullVp1ParamsBind!: GPUBindGroup;
   private cullVp2ParamsBind: GPUBindGroup | null = null;
@@ -578,6 +586,7 @@ export class Renderer {
     darkFloor: 0, // render pure-black material colours at this unlit luma (0 = off)
     freezeCull: false, // keep last cull results, camera stays live
     cullMoved: false, // rigid-transformed meshlets keep cone + HZB tests (DESIGN.md › Animation, D21)
+    cullPages: false, // models loaded while on share cull pages, culled per page (DESIGN.md › Cull pages)
     debugBuf: 0, // 0 off, 1 normal, 2 depth, 3 item id, 4 raw edge, 5 ao
     aoMode: 0, // 0 off, 1 motion (every frame), 2 static (accumulate at rest)
     aoRadius: 0.8, // world-space sampling radius (m)
@@ -1237,6 +1246,7 @@ export class Renderer {
       size: MAX_MODELS * COUNT_SLOT * COUNT_SLOTS,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
+    this.cullPages = new CullPages(dev, listEntryBytes(this.drawPath()), MAX_MODELS);
     this.statsBuf = dev.createBuffer({
       label: 'statsBuf',
       size: MAX_MODELS * COUNT_SLOT * COUNT_SLOTS,
@@ -1362,6 +1372,14 @@ export class Renderer {
         { binding: 3, resource: { buffer: this.clipBuf } },
       ],
     });
+    this.pagedCull = PagedCull.supported(dev)
+      ? new PagedCull(dev, this.cullPages, {
+          params: this.paramsBuf,
+          clip: this.clipBuf,
+          counts: this.countsBuf,
+          transforms: this.transformsBuf,
+        })
+      : null;
 
     // Explicit layout so one per-model bind group serves both sample counts.
     this.renderBGL = dev.createBindGroupLayout({
@@ -1728,27 +1746,41 @@ export class Renderer {
     const vertexBuf = mkBuf(positionsQ, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     const indexBuf = createIndexBuffer(dev, indices8.length, 1);
     dev.queue.writeBuffer(indexBuf, 0, indices8);
-    const cgColorBuf = mkBuf(cgColors, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
-    const meshletCullBuf = mkBuf(cull, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
-    // visibility starts at 0: the first frame's pass 2 discovers the model
-    // against the HZB the OTHER models built (pass 2 tests every meshlet and
-    // draws those pass 1 did not, vis != 1), so a swapped-in zone costs at most the
-    // meshlets other geometry does not hide — a seed of 1 made pass 1 draw
-    // every in-frustum meshlet of the zone first. Same picture either way.
-    const visBuf = dev.createBuffer({
-      label: 'modelVisBuf',
-      size: Math.max(MIN_MODEL_BUFFER_BYTES, meshletCount * 4),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    const meshletInfoBuf = mkBuf(meshletInfo, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    // cull-side data goes to the model's cull-page regions (cullPages.ts).
+    // Visibility starts at 0 (the allocation zeroes it): the first frame's
+    // pass 2 discovers the model against the HZB the OTHER models built
+    // (pass 2 tests every meshlet and draws those pass 1 did not, vis != 1),
+    // so a swapped-in zone costs at most the meshlets other geometry does not
+    // hide — a seed of 1 made pass 1 draw every in-frustum meshlet of the
+    // zone first. Same picture either way. Item states start zeroed too
+    // (written below): no selection, no override, identity transform.
+    // the pages' draw lists follow the CURRENT path: the path the pages were
+    // created for (device init, before the options arrive) may already be
+    // stale. Models still on the old path re-read their record regions when
+    // ensureLayout moves them over.
+    this.cullPages.setEntryBytes(listEntryBytes(this.drawPath()));
+    // the slot's count words double as its model-table key (the slot index).
+    // Shared pages only with the setting on AND a device that can cull them
+    // paged; otherwise a private page — the model's own buffers, as before.
+    const pageAlloc = this.cullPages.alloc(
+      { meshlets: meshletCount, items: packed.itemCount, colors: cgColors.length / 4 },
+      countOffset1 / (COUNT_SLOT * COUNT_SLOTS),
+      { countWord1: countOffset1 / 4, countWord2: countOffset2 / 4 },
+      this.options.cullPages && this.pagedCull !== null,
+    );
+    const regions = pageAlloc.page.regionsOf(pageAlloc);
+    const upload = (r: { buffer: GPUBuffer; offset: number }, data: ArrayBuffer | ArrayBufferView) => {
+      if (data instanceof ArrayBuffer) {
+        dev.queue.writeBuffer(r.buffer, r.offset, data);
+        return;
+      }
+      dev.queue.writeBuffer(r.buffer, r.offset, data.buffer as ArrayBuffer, data.byteOffset, data.byteLength);
+    };
+    upload(regions.cgColor, cgColors);
+    upload(regions.meshletCull, cull);
+    upload(regions.meshletInfo, meshletInfo);
+    dev.queue.writeBuffer(regions.itemState.buffer, regions.itemState.offset, new Uint8Array(regions.itemState.size));
 
-    // per-item [flags, colorRGBA8, transform_idx] (native 12-byte MeshItem);
-    // zero = no selection, no override, identity transform
-    const itemStateBuf = dev.createBuffer({
-      label: 'itemStateBuf',
-      size: Math.max(12, packed.itemCount * 12),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
     // ModelUni: info vec4u {item_base, live_active, 0, 0} + live mat4
     // (the live gizmo-drag group matrix; see setSelectionTransform)
     // ModelUni info.z = has authored normals (shader picks stream vs flat);
@@ -1765,9 +1797,9 @@ export class Renderer {
       layout: this.renderBGL,
       entries: [
         { binding: 0, resource: { buffer: this.frameBuf, size: FRAME_SIZE } },
-        { binding: 1, resource: { buffer: cgColorBuf } },
-        { binding: 2, resource: { buffer: meshletInfoBuf } },
-        { binding: 3, resource: { buffer: itemStateBuf } },
+        { binding: 1, resource: regions.cgColor },
+        { binding: 2, resource: regions.meshletInfo },
+        { binding: 3, resource: regions.itemState },
         { binding: 4, resource: { buffer: modelUniBuf } },
         { binding: 5, resource: { buffer: this.clipBuf } },
         { binding: 6, resource: { buffer: this.transformsBuf } },
@@ -1789,20 +1821,21 @@ export class Renderer {
       indexBuf,
       indexWidth: 1,
       indexCount: indices8.length,
-      cgColorBuf,
-      meshletCullBuf,
-      visBuf,
-      meshletInfoBuf,
-      itemStateBuf,
+      pageAlloc,
+      cgColor: regions.cgColor,
+      meshletCull: regions.meshletCull,
+      vis: regions.vis,
+      meshletInfo: regions.meshletInfo,
+      itemState: regions.itemState,
       normalBuf,
       modelUniBuf,
       itemBase,
       itemCount: packed.itemCount,
       transparent: hasBakedAlpha(cgColors),
       path,
-      recordBuf1: createListBuffer(dev, meshletCount, entry),
-      recordBuf2: createListBuffer(dev, meshletCount, entry),
-      sort: path === 'full' ? null : createSortLists(dev, meshletCount, path),
+      record1: regions.record1,
+      record2: regions.record2,
+      sort: path === 'full' ? null : createSortLists(dev, meshletCount, path, regions),
       outlineBuf: createListBuffer(dev, meshletCount, entry),
       full: null,
       renderBind,
@@ -1855,11 +1888,13 @@ export class Renderer {
     const entry = listEntryBytes(path);
     const entryChanged = listEntryBytes(m.path) !== entry;
     if (entryChanged) {
-      m.recordBuf1.destroy();
-      m.recordBuf2.destroy();
+      // the pages re-lay every model's lists at once (the first model to get
+      // here switches them); each model re-reads its record regions
+      this.cullPages.setEntryBytes(entry);
+      const regions = m.pageAlloc.page.regionsOf(m.pageAlloc);
+      m.record1 = regions.record1;
+      m.record2 = regions.record2;
       m.outlineBuf.destroy();
-      m.recordBuf1 = createListBuffer(dev, m.meshletCount, entry);
-      m.recordBuf2 = createListBuffer(dev, m.meshletCount, entry);
       m.outlineBuf = createListBuffer(dev, m.meshletCount, entry);
       dev.queue.writeBuffer(this.countsBuf, m.countOffset1, new Uint8Array(COUNT_SLOT * COUNT_SLOTS));
       changed = true;
@@ -1871,7 +1906,7 @@ export class Renderer {
       changed = true;
     }
     if (wantSort && !m.sort) {
-      m.sort = createSortLists(dev, m.meshletCount, path);
+      m.sort = createSortLists(dev, m.meshletCount, path, m.pageAlloc.page.regionsOf(m.pageAlloc));
       changed = true;
     }
     if (m.full && path !== 'full') {
@@ -1927,36 +1962,36 @@ export class Renderer {
   private bindModel(m: Omit<GpuModel, 'binds' | 'bytes'>): ModelBinds {
     const dev = this.device;
     const vp = m.path !== 'mdi';
-    const vpGeo = (listBuf: GPUBuffer | null | undefined): GPUBindGroup | null =>
+    const vpGeo = (listBuf: GPUBuffer | GPUBufferBinding | null | undefined): GPUBindGroup | null =>
       vp && listBuf && m.indexWidth === 1
         ? dev.createBindGroup({
             label: 'vpGeoBind',
             layout: this.vpGeoBGL,
             entries: [
-              { binding: 0, resource: { buffer: listBuf } },
-              { binding: 1, resource: { buffer: m.meshletCullBuf } },
+              { binding: 0, resource: 'buffer' in listBuf ? listBuf : { buffer: listBuf } },
+              { binding: 1, resource: m.meshletCull },
               { binding: 2, resource: { buffer: m.indexBuf } },
               { binding: 3, resource: { buffer: m.vertexBuf } },
             ],
           })
         : null;
     return {
-      cull1: this.cullBindOf(m, vp ? this.cullVp1Pipeline : this.cull1Pipeline, m.recordBuf1, m.countOffset1),
-      cull2: this.cullBindOf(m, vp ? this.cullVp2Pipeline : this.cull2Pipeline, m.recordBuf2, m.countOffset2),
-      vp1: vpGeo(m.recordBuf1),
-      vp2: vpGeo(m.recordBuf2),
+      cull1: this.cullBindOf(m, vp ? this.cullVp1Pipeline : this.cull1Pipeline, m.record1, m.countOffset1),
+      cull2: this.cullBindOf(m, vp ? this.cullVp2Pipeline : this.cull2Pipeline, m.record2, m.countOffset2),
+      vp1: vpGeo(m.record1),
+      vp2: vpGeo(m.record2),
       vpT: vpGeo(m.sort?.recordBufT),
       vpO: vpGeo(m.outlineBuf),
       vpFull: vpGeo(m.full?.fullListBuf),
       ...this.sortBindsOf(m),
       outlineList: this.outline.createListBind(dev, {
-        meshletCull: m.meshletCullBuf,
+        meshletCull: m.meshletCull,
         records: m.outlineBuf,
         counts: this.countsBuf,
         countOffset: m.countOffsetO,
-        vis: m.visBuf,
-        meshletInfo: m.meshletInfoBuf,
-        itemState: m.itemStateBuf,
+        vis: m.vis,
+        meshletInfo: m.meshletInfo,
+        itemState: m.itemState,
         modelUni: m.modelUniBuf,
       }),
     };
@@ -1969,24 +2004,24 @@ export class Renderer {
   private cullBindOf(
     m: Omit<GpuModel, 'binds' | 'bytes'>,
     pipeline: GPUComputePipeline,
-    recordBuf: GPUBuffer,
+    records: GPUBufferBinding,
     countOffset: number,
   ): GPUBindGroup {
     return this.device.createBindGroup({
       label: 'cullBind',
       layout: pipeline.getBindGroupLayout(0),
       entries: [
-        { binding: 0, resource: { buffer: m.meshletCullBuf } },
-        { binding: 1, resource: { buffer: recordBuf } },
+        { binding: 0, resource: m.meshletCull },
+        { binding: 1, resource: records },
         { binding: 2, resource: { buffer: this.countsBuf, offset: countOffset, size: m.path === 'mdi' ? 4 : 16 } },
-        { binding: 3, resource: { buffer: m.visBuf } },
-        { binding: 4, resource: { buffer: m.meshletInfoBuf } },
-        { binding: 5, resource: { buffer: m.itemStateBuf } },
+        { binding: 3, resource: m.vis },
+        { binding: 4, resource: m.meshletInfo },
+        { binding: 5, resource: m.itemState },
         { binding: 6, resource: { buffer: this.transformsBuf } },
         { binding: 7, resource: { buffer: m.modelUniBuf } },
-        { binding: 8, resource: { buffer: m.cgColorBuf } },
-        { binding: 9, resource: { buffer: m.sort?.candBuf ?? this.sortStandInCand } },
-        { binding: 10, resource: { buffer: m.sort?.sortBuf ?? this.sortStandInState } },
+        { binding: 8, resource: m.cgColor },
+        { binding: 9, resource: m.sort?.cand ?? { buffer: this.sortStandInCand } },
+        { binding: 10, resource: m.sort?.sortState ?? { buffer: this.sortStandInState } },
       ],
     });
   }
@@ -2007,7 +2042,7 @@ export class Renderer {
         label: 'sortScanBind',
         layout: this.sortScanPipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: sort.sortBuf } },
+          { binding: 0, resource: sort.sortState },
           { binding: 1, resource: { buffer: this.countsBuf, offset: m.countOffsetT, size: (SORT_COUNT_WORD + 1) * 4 } },
           { binding: 2, resource: { buffer: sort.sortArgsBuf } },
         ],
@@ -2016,10 +2051,10 @@ export class Renderer {
         label: 'sortScatterBind',
         layout: scatter.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: sort.candBuf } },
-          { binding: 1, resource: { buffer: sort.sortBuf } },
+          { binding: 0, resource: sort.cand },
+          { binding: 1, resource: sort.sortState },
           { binding: 2, resource: { buffer: sort.recordBufT } },
-          ...(vp ? [] : [{ binding: 3, resource: { buffer: m.meshletCullBuf } }]),
+          ...(vp ? [] : [{ binding: 3, resource: m.meshletCull }]),
         ],
       }),
     };
@@ -2167,7 +2202,7 @@ export class Renderer {
       return;
     }
     const words = Math.min(u.states.length, (m.itemCount - first) * 3);
-    this.device.queue.writeBuffer(m.itemStateBuf, first * 12, u.states, 0, words);
+    this.device.queue.writeBuffer(m.itemState.buffer, m.itemState.offset + first * 12, u.states, 0, words);
     if (!quiet) {
       this.stateVersion++; // re-render even when idle
     }
@@ -2176,15 +2211,16 @@ export class Renderer {
   /** Live selection transform (gizmo drag preview): one UBO write per model,
    * the shaders apply it to SELECTED items only. null = drag ended. */
   setSelectionTransform(matrix: Float32Array | null) {
-    for (const m of this.models) {
+    this.models.forEach((m, slot) => {
       if (m.dead) {
-        continue;
+        return;
       }
       this.device.queue.writeBuffer(m.modelUniBuf, 4, new Uint32Array([matrix ? 1 : 0]));
       if (matrix) {
         this.device.queue.writeBuffer(m.modelUniBuf, 16, matrix, 0, 16);
       }
-    }
+      this.cullPages.setLive(slot, matrix); // the paged cull's copy
+    });
     this.stateVersion++;
   }
 
@@ -2241,7 +2277,10 @@ export class Renderer {
     // width of the buffer copied below — a path switch during the await
     // swaps m.indexBuf but not these bytes
     const indexWidth = m.indexWidth;
-    const sources = [m.vertexBuf, m.indexBuf, m.meshletCullBuf, m.meshletInfoBuf, m.cgColorBuf];
+    // the cull-side records are the model's page regions (cullPages.ts)
+    const sources = [m.vertexBuf, m.indexBuf, m.meshletCull, m.meshletInfo, m.cgColor].map((src) =>
+      src instanceof GPUBuffer ? { buffer: src, offset: 0, size: src.size } : src,
+    );
     const staging = sources.map((src) =>
       dev.createBuffer({
         label: 'modelReadbackStaging',
@@ -2251,7 +2290,7 @@ export class Renderer {
     );
     const enc = dev.createCommandEncoder();
     sources.forEach((src, i) => {
-      enc.copyBufferToBuffer(src, 0, staging[i], 0, src.size);
+      enc.copyBufferToBuffer(src.buffer, src.offset, staging[i], 0, src.size);
     });
     dev.queue.submit([enc.finish()]);
     await Promise.all(staging.map((b) => b.mapAsync(GPUMapMode.READ)));
@@ -2294,7 +2333,7 @@ export class Renderer {
       if (m.dead || m.meshletCount === 0) {
         continue;
       }
-      const staging = [m.meshletCullBuf, m.meshletInfoBuf].map((src) =>
+      const staging = [m.meshletCull, m.meshletInfo].map((src) =>
         dev.createBuffer({
           label: 'fillStatsStaging',
           size: src.size,
@@ -2302,8 +2341,8 @@ export class Renderer {
         }),
       );
       const enc = dev.createCommandEncoder();
-      enc.copyBufferToBuffer(m.meshletCullBuf, 0, staging[0], 0, m.meshletCullBuf.size);
-      enc.copyBufferToBuffer(m.meshletInfoBuf, 0, staging[1], 0, m.meshletInfoBuf.size);
+      enc.copyBufferToBuffer(m.meshletCull.buffer, m.meshletCull.offset, staging[0], 0, m.meshletCull.size);
+      enc.copyBufferToBuffer(m.meshletInfo.buffer, m.meshletInfo.offset, staging[1], 0, m.meshletInfo.size);
       dev.queue.submit([enc.finish()]);
       await Promise.all(staging.map((b) => b.mapAsync(GPUMapMode.READ)));
       const cullU = new Uint32Array(staging[0].getMappedRange());
@@ -2371,6 +2410,7 @@ export class Renderer {
         continue;
       }
       destroyModelBuffers(m);
+      this.cullPages.release(m.pageAlloc);
       m.dead = true;
       m.meshletCount = 0;
       m.triangleCount = 0;
@@ -2380,6 +2420,16 @@ export class Renderer {
     }
   }
 
+  /** Whether a model gets its own cull dispatch this pass: a live model with
+   *  meshlets on a private page, or on a shared page the paged cull did not
+   *  cover (`pagedDone` false — its pass-2 groups wait for the first HZB). */
+  private culledPerModel(m: GpuModel, pagedDone: boolean): boolean {
+    if (m.dead || m.meshletCount === 0) {
+      return false;
+    }
+    return !(pagedDone && m.pageAlloc.page.shared);
+  }
+
   /** Unload every model and release its GPU buffers. */
   clearModels() {
     for (const m of this.models) {
@@ -2387,6 +2437,7 @@ export class Renderer {
         continue;
       }
       destroyModelBuffers(m);
+      this.cullPages.release(m.pageAlloc);
     }
     this.models = [];
     this.nextItemBase = 1;
@@ -2651,11 +2702,11 @@ export class Renderer {
           layout: this.snapBGL,
           entries: [
             { binding: 0, resource: { buffer: this.snapResultBuf } },
-            { binding: 1, resource: { buffer: m.meshletCullBuf } },
-            { binding: 2, resource: { buffer: m.meshletInfoBuf } },
+            { binding: 1, resource: m.meshletCull },
+            { binding: 2, resource: m.meshletInfo },
             { binding: 3, resource: { buffer: m.indexBuf } },
             { binding: 4, resource: { buffer: m.vertexBuf } },
-            { binding: 5, resource: { buffer: m.itemStateBuf } },
+            { binding: 5, resource: m.itemState },
             { binding: 6, resource: { buffer: this.transformsBuf } },
             { binding: 7, resource: { buffer: this.snapParamsBuf } },
             { binding: 8, resource: { buffer: m.modelUniBuf } },
@@ -2956,6 +3007,7 @@ export class Renderer {
         { binding: 3, resource: { buffer: this.clipBuf } },
       ],
     });
+    this.pagedCull?.setHzb(this.hzb.createView(), this.newBudgetBuf);
   }
 
   frame(canvas: HTMLCanvasElement) {
@@ -3490,21 +3542,22 @@ export class Renderer {
         if (sortActive) {
           for (const m of this.models) {
             if (!m.dead && m.meshletCount > 0 && m.transparent && m.sort) {
-              enc.clearBuffer(m.sort.sortBuf, 0, SORT_CLEAR_BYTES);
+              enc.clearBuffer(m.sort.sortState.buffer, m.sort.sortState.offset, SORT_CLEAR_BYTES);
             }
           }
         }
 
         // cull pass 1: meshlets visible last frame, frustum + cone
         const cull1 = enc.beginComputePass({ timestampWrites: this.timings.writes(0) });
-        cull1.setPipeline(vp ? this.cullVp1Pipeline : this.cull1Pipeline);
-        cull1.setBindGroup(1, vp ? this.cullVp1ParamsBind : this.cull1ParamsBind);
-        for (const m of this.models) {
-          if (m.dead || m.meshletCount === 0) {
-            continue;
+        const paged1 = this.pagedCull?.encode(cull1, false, vp) ?? false;
+        const perModel1 = this.models.filter((m) => this.culledPerModel(m, paged1));
+        if (perModel1.length > 0) {
+          cull1.setPipeline(vp ? this.cullVp1Pipeline : this.cull1Pipeline);
+          cull1.setBindGroup(1, vp ? this.cullVp1ParamsBind : this.cull1ParamsBind);
+          for (const m of perModel1) {
+            cull1.setBindGroup(0, m.binds.cull1);
+            cull1.dispatchWorkgroups(Math.ceil(m.meshletCount / 64));
           }
-          cull1.setBindGroup(0, m.binds.cull1);
-          cull1.dispatchWorkgroups(Math.ceil(m.meshletCount / 64));
         }
         cull1.end();
       }
@@ -3533,14 +3586,15 @@ export class Renderer {
 
         // cull pass 2: all meshlets, frustum + cone + occlusion; updates visibility
         const cull2 = enc.beginComputePass({ timestampWrites: this.timings.writes(3) });
-        cull2.setPipeline(vp ? this.cullVp2Pipeline : this.cull2Pipeline);
-        cull2.setBindGroup(1, vp ? this.cullVp2ParamsBind! : this.cull2ParamsBind!);
-        for (const m of this.models) {
-          if (m.dead || m.meshletCount === 0) {
-            continue;
+        const paged2 = this.pagedCull?.encode(cull2, true, vp) ?? false;
+        const perModel2 = this.models.filter((m) => this.culledPerModel(m, paged2));
+        if (perModel2.length > 0) {
+          cull2.setPipeline(vp ? this.cullVp2Pipeline : this.cull2Pipeline);
+          cull2.setBindGroup(1, vp ? this.cullVp2ParamsBind! : this.cull2ParamsBind!);
+          for (const m of perModel2) {
+            cull2.setBindGroup(0, m.binds.cull2);
+            cull2.dispatchWorkgroups(Math.ceil(m.meshletCount / 64));
           }
-          cull2.setBindGroup(0, m.binds.cull2);
-          cull2.dispatchWorkgroups(Math.ceil(m.meshletCount / 64));
         }
         cull2.end();
 

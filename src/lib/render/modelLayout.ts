@@ -6,15 +6,9 @@
 // only knows how, and what a model holds right now.
 // -----------------------------------------------------------------------------
 
-import {
-  type DrawPath,
-  type IndexWidth,
-  SORT_CANDIDATE_BYTES,
-  transparentEntryBytes,
-  VP_ENTRY_BYTES,
-} from './drawLayout';
+import type { ModelRegions } from './cullPages';
+import { type DrawPath, type IndexWidth, transparentEntryBytes, VP_ENTRY_BYTES } from './drawLayout';
 import type { FullList, GpuModel, SortLists } from './gpuModel';
-import { SORT_STATE_WORDS } from './shaders/cull';
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -60,23 +54,21 @@ export function createListBuffer(dev: GPUDevice, meshletCount: number, entryByte
 }
 
 /** The sorted blend list of a model with something transparent (DESIGN.md
- *  "Sorted blend pass"): the back-to-front list, the cull's [meshlet, bucket]
- *  candidates, the bucket histogram and the scatter's dispatch args — a
- *  buffer may not be writable storage and an indirect source in one pass,
- *  hence the args' own buffer. */
-export function createSortLists(dev: GPUDevice, meshletCount: number, path: DrawPath): SortLists {
+ *  "Sorted blend pass"): the back-to-front list and the scatter's dispatch
+ *  args are the model's own buffers — a buffer may not be writable storage
+ *  and an indirect source in one pass, hence the args' own buffer — while
+ *  the cull's [meshlet, bucket] candidates and the bucket histogram are the
+ *  model's cull-page regions. */
+export function createSortLists(
+  dev: GPUDevice,
+  meshletCount: number,
+  path: DrawPath,
+  regions: ModelRegions,
+): SortLists {
   return {
     recordBufT: createListBuffer(dev, meshletCount, transparentEntryBytes(path)),
-    candBuf: dev.createBuffer({
-      label: 'modelCandBuf',
-      size: sizeFor(meshletCount * SORT_CANDIDATE_BYTES),
-      usage: GPUBufferUsage.STORAGE,
-    }),
-    sortBuf: dev.createBuffer({
-      label: 'modelSortBuf',
-      size: SORT_STATE_WORDS * 4,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    }),
+    cand: regions.cand,
+    sortState: regions.sortState,
     sortArgsBuf: dev.createBuffer({
       label: 'modelSortArgsBuf',
       size: 16,
@@ -106,24 +98,12 @@ export function createFullList(dev: GPUDevice, meshletCount: number): FullList {
   return { fullListBuf, fullArgsBuf };
 }
 
-/** Every GPU buffer the model holds right now — core plus the optional lists. */
+/** Every GPU buffer the model owns outright — core plus the optional lists.
+ *  Its cull-page regions are not here: the page owns those buffers. */
 export function heldBuffers(m: GpuModel): GPUBuffer[] {
-  const out = [
-    m.vertexBuf,
-    m.indexBuf,
-    m.cgColorBuf,
-    m.meshletCullBuf,
-    m.visBuf,
-    m.meshletInfoBuf,
-    m.itemStateBuf,
-    m.normalBuf,
-    m.modelUniBuf,
-    m.recordBuf1,
-    m.recordBuf2,
-    m.outlineBuf,
-  ];
+  const out = [m.vertexBuf, m.indexBuf, m.normalBuf, m.modelUniBuf, m.outlineBuf];
   if (m.sort) {
-    out.push(m.sort.recordBufT, m.sort.candBuf, m.sort.sortBuf, m.sort.sortArgsBuf);
+    out.push(m.sort.recordBufT, m.sort.sortArgsBuf);
   }
   if (m.full) {
     out.push(m.full.fullListBuf, m.full.fullArgsBuf);
@@ -131,23 +111,28 @@ export function heldBuffers(m: GpuModel): GPUBuffer[] {
   return out;
 }
 
-/** Live GPU bytes of a model slot (residency budget accounting). */
+/** Live GPU bytes of a model slot (residency budget accounting): its own
+ *  buffers plus its cull-page regions. */
 export function modelBytesOf(m: GpuModel): number {
-  return heldBuffers(m).reduce((sum, b) => sum + b.size, 0);
+  const regions = [m.cgColor, m.meshletCull, m.vis, m.meshletInfo, m.itemState, m.record1, m.record2];
+  if (m.sort) {
+    regions.push(m.sort.cand, m.sort.sortState);
+  }
+  const own = heldBuffers(m).reduce((sum, b) => sum + b.size, 0);
+  return regions.reduce((sum, r) => sum + r.size, own);
 }
 
-/** Release every buffer the model holds (tombstone / scene clear). */
+/** Release every buffer the model owns (tombstone / scene clear); the caller
+ *  releases its cull-page room. */
 export function destroyModelBuffers(m: GpuModel): void {
   for (const b of heldBuffers(m)) {
     b.destroy();
   }
 }
 
-/** Free the optional sorted blend list. */
+/** Free the optional sorted blend list's own buffers. */
 export function destroySortLists(s: SortLists): void {
   s.recordBufT.destroy();
-  s.candBuf.destroy();
-  s.sortBuf.destroy();
   s.sortArgsBuf.destroy();
 }
 

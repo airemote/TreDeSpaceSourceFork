@@ -416,6 +416,7 @@ export const viewport: PanelDefinition = {
       o.pixelRatio = s.smartPixelRatio ? (isMobileDevice() ? 1 : null) : s.useDevicePixelRatio ? null : s.pixelRatio;
       o.freezeCull = s.freezeCull;
       o.cullMoved = s.cullMoved;
+      o.cullPages = s.cullPages;
       o.geoEdges = s.geoEdges;
       o.itemEdges = s.itemEdges;
       o.sketch = s.sketch;

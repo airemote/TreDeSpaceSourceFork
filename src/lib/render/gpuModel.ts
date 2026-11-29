@@ -1,6 +1,7 @@
 // Per-model GPU resources + the draw-list replay shared by every pass that
 // re-renders the scene's culled geometry (item pick, outline mask).
 
+import type { GpuRegion, PageAlloc } from './cullPages';
 import type { DrawPath, IndexWidth } from './drawLayout';
 import { SORT_COUNT_WORD } from './shaders/cull';
 
@@ -22,10 +23,11 @@ export const TRANSPARENT_COUNT_OFFSET = SORT_COUNT_WORD * 4;
 export interface SortLists {
   /** Back-to-front draw list (MDI records / vertex-pull entry pairs). */
   recordBufT: GPUBuffer;
-  /** Transparent candidates from both cull passes: [meshlet, bucket] pairs. */
-  candBuf: GPUBuffer;
-  /** Bucket histogram → scatter bases, candidate count. */
-  sortBuf: GPUBuffer;
+  /** Transparent candidates from both cull passes: [meshlet, bucket] pairs
+   *  (the model's cull-page region). */
+  cand: GpuRegion;
+  /** Bucket histogram → scatter bases, candidate count (cull-page region). */
+  sortState: GpuRegion;
   /** Scatter dispatch args (indirect), written by the scan pass. */
   sortArgsBuf: GPUBuffer;
 }
@@ -68,11 +70,14 @@ export interface GpuModel {
   indexWidth: IndexWidth;
   /** Index slots the buffers hold (the pack's u8 length, a multiple of 4). */
   indexCount: number;
-  cgColorBuf: GPUBuffer;
-  meshletCullBuf: GPUBuffer;
-  visBuf: GPUBuffer;
-  meshletInfoBuf: GPUBuffer;
-  itemStateBuf: GPUBuffer; // per-item [flags, colorRGBA8, transform_idx] (MeshItem)
+  /** The model's room in its cull page (cullPages.ts) — the regions below
+   *  and the sorted list's candidates/state live there. */
+  pageAlloc: PageAlloc;
+  cgColor: GpuRegion;
+  meshletCull: GpuRegion;
+  vis: GpuRegion;
+  meshletInfo: GpuRegion;
+  itemState: GpuRegion; // per-item [flags, colorRGBA8, transform_idx] (MeshItem)
   normalBuf: GPUBuffer; // authored oct normals (u32/vertex) or a 1-word dummy
   modelUniBuf: GPUBuffer; // {item_base}
   itemBase: number; // global id-buffer offset (0 = background)
@@ -85,9 +90,9 @@ export interface GpuModel {
   transparent: boolean;
   /** Draw path the lists and bind groups are laid out for. */
   path: DrawPath;
-  /** Pass-1 / pass-2 cull lists, entry size per path. */
-  recordBuf1: GPUBuffer;
-  recordBuf2: GPUBuffer;
+  /** Pass-1 / pass-2 cull lists, entry size per path (cull-page regions). */
+  record1: GpuRegion;
+  record2: GpuRegion;
   /** Sorted blend list — null only on the no-cull path, which never sorts. */
   sort: SortLists | null;
   /** Outline mask list (outlinePass.ts). */
@@ -103,24 +108,29 @@ export interface GpuModel {
   countOffsetO: number;
 }
 
-/** A draw list's MDI record buffer, its count-slot byte offset and its
- *  vertex-pull bind group (null under MDI). */
-export type DrawListRef = Readonly<{ buf: GPUBuffer; offset: number; vpBind: GPUBindGroup | null }>;
+/** A draw list's MDI record buffer and the list's byte offset in it, its
+ *  count-slot byte offset and its vertex-pull bind group (null under MDI). */
+export type DrawListRef = Readonly<{ buf: GPUBuffer; bufOffset: number; offset: number; vpBind: GPUBindGroup | null }>;
 
 /** One of a model's draw lists — null when the model does not hold it (the
  *  sorted list on the no-cull path), which draws nothing either way. */
 export function drawListOf(m: GpuModel, list: DrawList): DrawListRef | null {
   if (list === 1) {
-    return { buf: m.recordBuf1, offset: m.countOffset1, vpBind: m.binds.vp1 };
+    return { buf: m.record1.buffer, bufOffset: m.record1.offset, offset: m.countOffset1, vpBind: m.binds.vp1 };
   }
   if (list === 2) {
-    return { buf: m.recordBuf2, offset: m.countOffset2, vpBind: m.binds.vp2 };
+    return { buf: m.record2.buffer, bufOffset: m.record2.offset, offset: m.countOffset2, vpBind: m.binds.vp2 };
   }
   if (list === OUTLINE_LIST) {
-    return { buf: m.outlineBuf, offset: m.countOffsetO, vpBind: m.binds.vpO };
+    return { buf: m.outlineBuf, bufOffset: 0, offset: m.countOffsetO, vpBind: m.binds.vpO };
   }
   return m.sort
-    ? { buf: m.sort.recordBufT, offset: m.countOffsetT + TRANSPARENT_COUNT_OFFSET, vpBind: m.binds.vpT }
+    ? {
+        buf: m.sort.recordBufT,
+        bufOffset: 0,
+        offset: m.countOffsetT + TRANSPARENT_COUNT_OFFSET,
+        vpBind: m.binds.vpT,
+      }
     : null;
 }
 
@@ -198,7 +208,7 @@ function replayModelList(
       pass as unknown as {
         multiDrawIndexedIndirect(b: GPUBuffer, o: number, max: number, cb: GPUBuffer, co: number): void;
       }
-    ).multiDrawIndexedIndirect(ref.buf, 0, m.meshletCount, countsBuf, ref.offset);
+    ).multiDrawIndexedIndirect(ref.buf, ref.bufOffset, m.meshletCount, countsBuf, ref.offset);
     return;
   }
   if (!ref.vpBind) {

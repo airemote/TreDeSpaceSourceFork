@@ -25,8 +25,9 @@ export function CullingSection() {
             previous one has finished on the GPU, so a slow GPU runs below it); Cut size drops meshlets smaller than
             that many pixels while the camera moves, and Protect distance keeps the nearby ones; Freeze cull stops
             updating the visible set (debugging); Occlusion-cull moved items keeps the back-face and occlusion tests for
-            moved and animated items (rigid moves only — scaled items are still always drawn); Vertex pull is the
-            culling path that needs no multi-draw extension.
+            moved and animated items (rigid moves only — scaled items are still always drawn); Shared cull pages
+            (experimental) culls many models in one GPU dispatch — much faster with hundreds of models, and applies to
+            models loaded after the change; Vertex pull is the culling path that needs no multi-draw extension.
           </>
         }
       >
@@ -53,6 +54,11 @@ export function CullingSection() {
           checked={v.cullMoved}
           shortcut="render.cullMoved"
           onChange={(x) => act.update({ cullMoved: x })}
+        />
+        <Checkbox
+          label="Shared cull pages (experimental)"
+          checked={v.cullPages}
+          onChange={(x) => act.update({ cullPages: x })}
         />
         <Checkbox
           label="Vertex-pull culling (no MDI needed)"

@@ -606,6 +606,9 @@ export interface RenderingSettings {
   freezeCull: boolean;
   /** moved / animated items keep the back-face and occlusion tests (rigid moves only) */
   cullMoved: boolean;
+  /** experimental: models loaded while on share cull pages and are culled one
+   *  GPU dispatch per page (faster with many models); applies to later loads */
+  cullPages: boolean;
   /** metres around the camera never pixel-culled */
   protectDist: number;
   /** pixel-size cut while the camera moves (px) */

@@ -48,6 +48,10 @@ export interface ViewerState {
   /** Cull upgrade (DESIGN.md › Animation): rigid-transformed and animated meshlets
    *  keep the cone + HZB occlusion tests instead of always drawing in-frustum. */
   cullMoved: boolean;
+  /** Shared cull pages (DESIGN.md › Cull pages): models loaded while on share
+   *  page buffers and are culled one dispatch per page; off, each model keeps
+   *  its own buffers and dispatch. Applies to models loaded after the change. */
+  cullPages: boolean;
   /** Render scale (canvas px per CSS px). Ignored when useDevicePixelRatio. */
   pixelRatio: number;
   /** Follow window.devicePixelRatio instead of the fixed pixelRatio. */
@@ -242,6 +246,7 @@ export const initialViewerState: ViewerState = {
   msaa4x: true,
   freezeCull: false,
   cullMoved: false,
+  cullPages: false,
   pixelRatio: 1,
   useDevicePixelRatio: false,
   smartPixelRatio: true,
