@@ -40,6 +40,10 @@ export const MDI_RECORD_BYTES = 20;
 export const VP_ENTRY_BYTES = 4;
 /** Sorted-blend candidate: [meshlet, bucket]. */
 export const SORT_CANDIDATE_BYTES = 8;
+/** Per-item state [flags, colorRGBA8, transform_idx] (MeshItem). */
+export const ITEM_STATE_BYTES = 12;
+/** Colour-group colour: one vec4f. */
+export const CG_COLOR_BYTES = 16;
 
 // -----------------------------------------------------------------------------
 // Helpers

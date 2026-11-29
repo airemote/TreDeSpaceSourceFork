@@ -449,9 +449,10 @@ export class Renderer {
   private countsBuf!: GPUBuffer;
   /** Cull-side model data, a region per model (cullPages.ts). */
   private cullPages!: CullPages;
-  /** One cull dispatch per shared page instead of per model (pagedCull.ts);
-   *  null when the device cannot bind it — every model then gets a private
-   *  page and the per-model cull, whatever `options.cullPages` says. */
+  /** One cull dispatch per shared page instead of per model (pagedCull.ts).
+   *  Created on the first model loaded with `options.cullPages` on, so with
+   *  the setting off nothing of it is compiled or encoded; stays null when
+   *  the device cannot bind it — every model then gets a private page. */
   private pagedCull: PagedCull | null = null;
   private cull1ParamsBind!: GPUBindGroup;
   private cullVp1ParamsBind!: GPUBindGroup;
@@ -1372,14 +1373,6 @@ export class Renderer {
         { binding: 3, resource: { buffer: this.clipBuf } },
       ],
     });
-    this.pagedCull = PagedCull.supported(dev)
-      ? new PagedCull(dev, this.cullPages, {
-          params: this.paramsBuf,
-          clip: this.clipBuf,
-          counts: this.countsBuf,
-          transforms: this.transformsBuf,
-        })
-      : null;
 
     // Explicit layout so one per-model bind group serves both sample counts.
     this.renderBGL = dev.createBindGroupLayout({
@@ -1757,7 +1750,9 @@ export class Renderer {
     // the pages' draw lists follow the CURRENT path: the path the pages were
     // created for (device init, before the options arrive) may already be
     // stale. Models still on the old path re-read their record regions when
-    // ensureLayout moves them over.
+    // ensureLayout moves them over at the start of the next frame — until
+    // then their record regions and list bind groups name replaced buffers,
+    // so nothing may replay their lists outside frame().
     this.cullPages.setEntryBytes(listEntryBytes(this.drawPath()));
     // the slot's count words double as its model-table key (the slot index).
     // Shared pages only with the setting on AND a device that can cull them
@@ -1766,7 +1761,7 @@ export class Renderer {
       { meshlets: meshletCount, items: packed.itemCount, colors: cgColors.length / 4 },
       countOffset1 / (COUNT_SLOT * COUNT_SLOTS),
       { countWord1: countOffset1 / 4, countWord2: countOffset2 / 4 },
-      this.options.cullPages && this.pagedCull !== null,
+      this.options.cullPages && this.ensurePagedCull(),
     );
     const regions = pageAlloc.page.regionsOf(pageAlloc);
     const upload = (r: { buffer: GPUBuffer; offset: number }, data: ArrayBuffer | ArrayBufferView) => {
@@ -1774,7 +1769,7 @@ export class Renderer {
         dev.queue.writeBuffer(r.buffer, r.offset, data);
         return;
       }
-      dev.queue.writeBuffer(r.buffer, r.offset, data.buffer as ArrayBuffer, data.byteOffset, data.byteLength);
+      dev.queue.writeBuffer(r.buffer, r.offset, data.buffer, data.byteOffset, data.byteLength);
     };
     upload(regions.cgColor, cgColors);
     upload(regions.meshletCull, cull);
@@ -1962,13 +1957,13 @@ export class Renderer {
   private bindModel(m: Omit<GpuModel, 'binds' | 'bytes'>): ModelBinds {
     const dev = this.device;
     const vp = m.path !== 'mdi';
-    const vpGeo = (listBuf: GPUBuffer | GPUBufferBinding | null | undefined): GPUBindGroup | null =>
-      vp && listBuf && m.indexWidth === 1
+    const vpGeo = (list: GPUBufferBinding | null): GPUBindGroup | null =>
+      vp && list && m.indexWidth === 1
         ? dev.createBindGroup({
             label: 'vpGeoBind',
             layout: this.vpGeoBGL,
             entries: [
-              { binding: 0, resource: 'buffer' in listBuf ? listBuf : { buffer: listBuf } },
+              { binding: 0, resource: list },
               { binding: 1, resource: m.meshletCull },
               { binding: 2, resource: { buffer: m.indexBuf } },
               { binding: 3, resource: { buffer: m.vertexBuf } },
@@ -1980,9 +1975,9 @@ export class Renderer {
       cull2: this.cullBindOf(m, vp ? this.cullVp2Pipeline : this.cull2Pipeline, m.record2, m.countOffset2),
       vp1: vpGeo(m.record1),
       vp2: vpGeo(m.record2),
-      vpT: vpGeo(m.sort?.recordBufT),
-      vpO: vpGeo(m.outlineBuf),
-      vpFull: vpGeo(m.full?.fullListBuf),
+      vpT: vpGeo(m.sort ? { buffer: m.sort.recordBufT } : null),
+      vpO: vpGeo({ buffer: m.outlineBuf }),
+      vpFull: vpGeo(m.full ? { buffer: m.full.fullListBuf } : null),
       ...this.sortBindsOf(m),
       outlineList: this.outline.createListBind(dev, {
         meshletCull: m.meshletCull,
@@ -2418,6 +2413,27 @@ export class Renderer {
     if (!opts.quiet) {
       this.lastKey = ''; // force re-render without the removed geometry
     }
+  }
+
+  /** The paged cull, created on first need; false when the device cannot
+   *  bind it (the model then gets a private page). */
+  private ensurePagedCull(): boolean {
+    if (this.pagedCull) {
+      return true;
+    }
+    if (!PagedCull.supported(this.device)) {
+      return false;
+    }
+    this.pagedCull = new PagedCull(this.device, this.cullPages, {
+      params: this.paramsBuf,
+      clip: this.clipBuf,
+      counts: this.countsBuf,
+      transforms: this.transformsBuf,
+    });
+    if (this.hzb) {
+      this.pagedCull.setHzb(this.hzb.createView(), this.newBudgetBuf);
+    }
+    return true;
   }
 
   /** Whether a model gets its own cull dispatch this pass: a live model with
@@ -3429,6 +3445,7 @@ export class Renderer {
     }
 
     const enc = dev.createCommandEncoder();
+    this.cullPages.flushZero(enc); // newly allocated cull-page space, before any pass reads it
     const swapTex = this.context.getCurrentTexture();
     const swapView = swapTex.createView();
     const sceneView = usePost ? this.sceneColor!.createView() : swapView;
@@ -3849,6 +3866,7 @@ export class Renderer {
   private submitPicksOnly(canvas: HTMLCanvasElement) {
     const dev = this.device;
     const enc = dev.createCommandEncoder({ label: 'picksOnly' });
+    this.cullPages.flushZero(enc); // the item pick replays draw lists
     const pickJob = this.encodeDepthPick(enc, dev);
     const itemPickJob = this.itemPick.encode(
       enc,

@@ -8,7 +8,15 @@
 // its owner.
 // -----------------------------------------------------------------------------
 
-import { CULL_RECORD_BYTES, INFO_RECORD_BYTES, SORT_CANDIDATE_BYTES, VIS_BYTES } from './drawLayout';
+import {
+  CG_COLOR_BYTES,
+  CULL_RECORD_BYTES,
+  INFO_RECORD_BYTES,
+  ITEM_STATE_BYTES,
+  SORT_CANDIDATE_BYTES,
+  VIS_BYTES,
+} from './drawLayout';
+import { sizeFor } from './modelLayout';
 import { SORT_STATE_WORDS } from './shaders/cull';
 import { type Span, SpanAllocator } from './spanAllocator';
 
@@ -33,7 +41,9 @@ export interface PageAlloc {
 }
 
 /** A model's regions, one per page buffer, sized to its exact counts — the
- *  per-model shaders bound-check against the binding length. */
+ *  per-model shaders bound-check against the binding length. The size floor
+ *  (modelLayout sizeFor) always fits: a unit holds at least 256 B of every
+ *  record type. */
 export interface ModelRegions {
   meshletCull: GpuRegion;
   meshletInfo: GpuRegion;
@@ -48,6 +58,9 @@ export interface ModelRegions {
 
 /** The model-table fields of one model slot (shaders/cull.ts ModelEntry). */
 export type ModelEntryInit = Readonly<{ countWord1: number; countWord2: number }>;
+
+/** What a page is sized for, in elements (sorts = model sort states). */
+type PageCapacity = Readonly<{ meshlets: number; items: number; colors: number; sorts: number }>;
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -75,9 +88,6 @@ const MAX_PAGE_MESHLETS = 1 << 20;
  *  meshlets of capacity (a page of tiny models fills up and opens the next). */
 const MESHLETS_PER_SORT_STATE = 256;
 const MIN_SORT_STATES = 256;
-/** Smallest binding any region hands out (the largest stride a per-model
- *  binding reads is 48 B — see MIN_MODEL_BUFFER_BYTES). */
-const MIN_REGION_BYTES = 64;
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
 const PAGE_USAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
@@ -110,35 +120,29 @@ export class CullPage {
   record2: GPUBuffer;
   /** Bumped whenever a buffer is replaced — bind groups over the page key on it. */
   version = 0;
+  /** Set once destroy() ran — pending zeroing skips it. */
+  destroyed = false;
   private readonly dev: GPUDevice;
   private entryBytes: number;
 
-  constructor(
-    dev: GPUDevice,
-    shared: boolean,
-    meshletCapacity: number,
-    itemCapacity: number,
-    colorCapacity: number,
-    sortCapacity: number,
-    entryBytes: number,
-  ) {
+  constructor(dev: GPUDevice, shared: boolean, cap: PageCapacity, entryBytes: number) {
     this.dev = dev;
     this.shared = shared;
-    this.meshletCapacity = meshletCapacity;
-    this.meshletUnits = new SpanAllocator(meshletCapacity / MESHLET_UNIT);
-    this.itemUnits = new SpanAllocator(itemCapacity / ITEM_UNIT);
-    this.colorUnits = new SpanAllocator(colorCapacity / COLOR_UNIT);
-    this.sortSlots = new SpanAllocator(sortCapacity);
+    this.meshletCapacity = cap.meshlets;
+    this.meshletUnits = new SpanAllocator(cap.meshlets / MESHLET_UNIT);
+    this.itemUnits = new SpanAllocator(cap.items / ITEM_UNIT);
+    this.colorUnits = new SpanAllocator(cap.colors / COLOR_UNIT);
+    this.sortSlots = new SpanAllocator(cap.sorts);
     const mk = (label: string, size: number): GPUBuffer => dev.createBuffer({ label, size, usage: PAGE_USAGE });
-    this.meshletCull = mk('pageMeshletCull', meshletCapacity * CULL_RECORD_BYTES);
-    this.meshletInfo = mk('pageMeshletInfo', meshletCapacity * INFO_RECORD_BYTES);
-    this.vis = mk('pageVis', meshletCapacity * VIS_BYTES);
-    this.cand = mk('pageCand', meshletCapacity * SORT_CANDIDATE_BYTES);
-    this.sortState = mk('pageSortState', sortCapacity * SORT_STATE_STRIDE);
-    this.itemState = mk('pageItemState', itemCapacity * 12);
-    this.cgColor = mk('pageCgColor', colorCapacity * 16);
-    this.chunks = mk('pageChunks', (meshletCapacity / MESHLET_UNIT) * 4);
-    dev.queue.writeBuffer(this.chunks, 0, new Uint32Array(meshletCapacity / MESHLET_UNIT).fill(NO_MODEL));
+    this.meshletCull = mk('pageMeshletCull', cap.meshlets * CULL_RECORD_BYTES);
+    this.meshletInfo = mk('pageMeshletInfo', cap.meshlets * INFO_RECORD_BYTES);
+    this.vis = mk('pageVis', cap.meshlets * VIS_BYTES);
+    this.cand = mk('pageCand', cap.meshlets * SORT_CANDIDATE_BYTES);
+    this.sortState = mk('pageSortState', cap.sorts * SORT_STATE_STRIDE);
+    this.itemState = mk('pageItemState', cap.items * ITEM_STATE_BYTES);
+    this.cgColor = mk('pageCgColor', cap.colors * CG_COLOR_BYTES);
+    this.chunks = mk('pageChunks', (cap.meshlets / MESHLET_UNIT) * 4);
+    dev.queue.writeBuffer(this.chunks, 0, new Uint32Array(cap.meshlets / MESHLET_UNIT).fill(NO_MODEL));
     this.entryBytes = entryBytes;
     this.record1 = this.createRecords('pageRecord1');
     this.record2 = this.createRecords('pageRecord2');
@@ -220,8 +224,16 @@ export class CullPage {
       record2: per(this.record2, this.entryBytes),
       cand: per(this.cand, SORT_CANDIDATE_BYTES),
       sortState: { buffer: this.sortState, offset: a.sort.start * SORT_STATE_STRIDE, size: SORT_STATE_WORDS * 4 },
-      itemState: { buffer: this.itemState, offset: a.items.start * ITEM_UNIT * 12, size: sizeFor(a.need.items * 12) },
-      cgColor: { buffer: this.cgColor, offset: a.colors.start * COLOR_UNIT * 16, size: sizeFor(a.need.colors * 16) },
+      itemState: {
+        buffer: this.itemState,
+        offset: a.items.start * ITEM_UNIT * ITEM_STATE_BYTES,
+        size: sizeFor(a.need.items * ITEM_STATE_BYTES),
+      },
+      cgColor: {
+        buffer: this.cgColor,
+        offset: a.colors.start * COLOR_UNIT * CG_COLOR_BYTES,
+        size: sizeFor(a.need.colors * CG_COLOR_BYTES),
+      },
     };
   }
 
@@ -238,6 +250,7 @@ export class CullPage {
   }
 
   destroy(): void {
+    this.destroyed = true;
     for (const b of [
       this.meshletCull,
       this.meshletInfo,
@@ -272,13 +285,17 @@ export class CullPage {
  *  first shared page with room; a new shared page doubles the shared capacity
  *  so far (FIRST_PAGE_MESHLETS … MAX_PAGE_MESHLETS) or fits one oversized
  *  model exactly. A private model gets a page of its own, sized to it. An
- *  emptied page is released. */
+ *  emptied private page is released at once; ONE emptied shared page is kept
+ *  for the next model, so a lone model leaving and coming back (variant swap,
+ *  recovery tombstones) does not create and destroy a page each time. */
 export class CullPages {
   /** One ModelEntry per renderer model slot (shaders/cull.ts). */
   readonly modelTable: GPUBuffer;
   private readonly dev: GPUDevice;
   private list: CullPage[] = [];
   private entryBytes: number;
+  /** Allocations whose reused space is not zeroed yet (flushZero). */
+  private pendingZero: PageAlloc[] = [];
 
   constructor(dev: GPUDevice, entryBytes: number, maxModels: number) {
     this.dev = dev;
@@ -296,17 +313,16 @@ export class CullPages {
   }
 
   /** Reserve a model slot's room — in a shared page (opening one when none
-   *  has room) or a private page of its own — zero its mutable state, map its
-   *  units to the slot and write its model entry. */
+   *  has room) or a private page of its own — map its units to the slot and
+   *  write its model entry. Its mutable state is zeroed by the next
+   *  flushZero, which the renderer encodes before anything reads it. */
   alloc(need: PageNeed, slot: number, init: ModelEntryInit, shared: boolean): PageAlloc {
     const a = shared ? this.sharedPages.reduce<PageAlloc | null>((hit, p) => hit ?? p.tryAlloc(need), null) : null;
     const alloc = a ?? (shared ? this.openSharedPage(need) : this.openPrivatePage(need)).tryAlloc(need);
     if (!alloc) {
       throw new Error('cull page sized for a model cannot hold it');
     }
-    const enc = this.dev.createCommandEncoder({ label: 'cullPageZero' });
-    alloc.page.zero(alloc, enc);
-    this.dev.queue.submit([enc.finish()]);
+    this.pendingZero.push(alloc);
     this.writeEntry(alloc, slot, init);
     alloc.page.setOwner(alloc, slot);
     return alloc;
@@ -314,11 +330,28 @@ export class CullPages {
 
   /** Free a slot's room; its model entry is left for the next owner. */
   release(a: PageAlloc): void {
-    a.page.release(a);
-    if (a.page.isEmpty) {
-      a.page.destroy();
-      this.list = this.list.filter((p) => p !== a.page);
+    const page = a.page;
+    page.release(a);
+    if (!page.isEmpty) {
+      return;
     }
+    const keep = page.shared && !this.list.some((p) => p !== page && p.shared && p.isEmpty);
+    if (!keep) {
+      page.destroy();
+      this.list = this.list.filter((p) => p !== page);
+    }
+  }
+
+  /** Zero what previous owners left in newly allocated space — visibility,
+   *  both draw lists, the sort state — into the caller's encoder, ahead of
+   *  any pass that reads them. One clear set per allocation, no own submit. */
+  flushZero(enc: GPUCommandEncoder): void {
+    for (const a of this.pendingZero) {
+      if (!a.page.destroyed) {
+        a.page.zero(a, enc);
+      }
+    }
+    this.pendingZero = [];
   }
 
   /** The live gizmo-drag preview of a slot (mirrors its ModelUni). */
@@ -353,22 +386,20 @@ export class CullPages {
     const items = Math.max(meshlets, unitsFor(need.items, ITEM_UNIT) * ITEM_UNIT);
     const colors = Math.max(meshlets / 4, unitsFor(need.colors, COLOR_UNIT) * COLOR_UNIT);
     const sorts = Math.max(MIN_SORT_STATES, meshlets / MESHLETS_PER_SORT_STATE);
-    const page = new CullPage(this.dev, true, meshlets, items, colors, sorts, this.entryBytes);
+    const page = new CullPage(this.dev, true, { meshlets, items, colors, sorts }, this.entryBytes);
     this.list.push(page);
     return page;
   }
 
   /** A page holding exactly one model: its own buffers, rounded to units. */
   private openPrivatePage(need: PageNeed): CullPage {
-    const page = new CullPage(
-      this.dev,
-      false,
-      unitsFor(need.meshlets, MESHLET_UNIT) * MESHLET_UNIT,
-      unitsFor(need.items, ITEM_UNIT) * ITEM_UNIT,
-      unitsFor(need.colors, COLOR_UNIT) * COLOR_UNIT,
-      1,
-      this.entryBytes,
-    );
+    const cap = {
+      meshlets: unitsFor(need.meshlets, MESHLET_UNIT) * MESHLET_UNIT,
+      items: unitsFor(need.items, ITEM_UNIT) * ITEM_UNIT,
+      colors: unitsFor(need.colors, COLOR_UNIT) * COLOR_UNIT,
+      sorts: 1,
+    };
+    const page = new CullPage(this.dev, false, cap, this.entryBytes);
     this.list.push(page);
     return page;
   }
@@ -400,10 +431,4 @@ export class CullPages {
  *  cut coarse variant) still has bindable, non-zero regions. */
 function unitsFor(n: number, unit: number): number {
   return Math.max(1, Math.ceil(n / unit));
-}
-
-/** Binding bytes for `bytes` of content: 4-aligned, never under the floor.
- *  The floor always fits: a unit holds at least 256 B of every record type. */
-function sizeFor(bytes: number): number {
-  return Math.max(MIN_REGION_BYTES, Math.ceil(bytes / 4) * 4);
 }

@@ -72,6 +72,7 @@ struct CullParams {
 // the paged path (one dispatch per cull page) reads them from the model table
 // (enter() below). Every array access goes through these bases.
 var<private> g_mbase: u32;  // first meshlet slot
+var<private> g_mcount: u32; // the model's meshlet count (candidate fence)
 var<private> g_ibase: u32;  // first item state
 var<private> g_cbase: u32;  // first colour-group colour
 var<private> g_cword: u32;  // this pass's count-slot word
@@ -161,6 +162,9 @@ fn sort_bucket(center: vec3f) -> u32 {
 fn emit_transparent(m: MeshletCull, i: u32) {
   let b = sort_bucket(m.center);
   let c = atomicAdd(&sort_state[g_sbase + SORT_BUCKETS], 1u);
+  // at most one candidate per meshlet per frame; a count past that (state
+  // the frame's clear missed) must not spill into the next model's slots
+  if (c >= g_mcount) { return; }
   cand[(g_mbase + c) * 2u] = i;
   cand[(g_mbase + c) * 2u + 1u] = b;
   atomicAdd(&sort_state[g_sbase + b], 1u);
@@ -389,7 +393,8 @@ struct ModelUniCull {
 @group(0) @binding(7) var<uniform> model_uni_cull: ModelUniCull;
 
 fn enter(gid: vec3u, nwg: vec3u) -> u32 {
-  if (gid.x >= arrayLength(&meshlets) / MESHLET_WORDS) { return NO_THREAD; }
+  g_mcount = arrayLength(&meshlets) / MESHLET_WORDS;
+  if (gid.x >= g_mcount) { return NO_THREAD; }
   g_live = model_uni_cull.info.y == 1u;
   g_global = model_uni_cull.global;
   return gid.x;
@@ -425,6 +430,7 @@ fn enter(gid: vec3u, nwg: vec3u) -> u32 {
   let i = slot - e.meshlet_base;
   if (i >= e.meshlet_count) { return NO_THREAD; }
   g_mbase = e.meshlet_base;
+  g_mcount = e.meshlet_count;
   g_ibase = e.item_base;
   g_cbase = e.color_base;
   g_cword = ${pass2 ? 'e.count_word2' : 'e.count_word1'};

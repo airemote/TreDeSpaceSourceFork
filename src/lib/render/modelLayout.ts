@@ -28,7 +28,7 @@ const VP_VERTICES_PER_MESHLET = 372;
 // -----------------------------------------------------------------------------
 
 /** Byte size for `bytes` of content: 4-aligned, never under the floor. */
-function sizeFor(bytes: number): number {
+export function sizeFor(bytes: number): number {
   return Math.max(MIN_MODEL_BUFFER_BYTES, Math.ceil(bytes / 4) * 4);
 }
 

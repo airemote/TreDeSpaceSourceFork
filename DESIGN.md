@@ -254,7 +254,14 @@ own. Key facts, kept here so the port history isn't lost:
   cull 1 + 2 from 12–13 ms to 0.4–0.5 ms, the still frame from 19.6 to
   6.9 ms of GPU time; one Huldra set (10 models) from 0.18 to 0.03 ms.
   Cost: page slack — at 2.4 M meshlets the pages hold ~3 M slots (~110 MB
-  above the regions in use).
+  above the regions in use). **Open before it can default on:** the VRAM
+  budget (residency) counts a model's exact regions (`modelBytesOf`), not
+  the page slack, and swapping a shared-page model out frees nothing until
+  its page empties — under a tight budget real use sits above the cap. A
+  page-aware budget (count pages, prefer evicting whole pages) is the fix.
+  One emptied shared page is kept for reuse so a lone model leaving and
+  returning does not churn pages; new space is zeroed in the next frame's
+  encoder (`flushZero`), not by a submit per model.
 - **Cone culling, orthographic** (2026-11-19). Orthographic uses
   meshoptimizer's orthographic form `dot(forward, axis) >= cutoff`; the
   perspective, apex-free form `dot(c - eye, axis) >= cutoff·|c - eye| + r` is

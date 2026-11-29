@@ -96,12 +96,13 @@ export class PagedCull {
     }
   }
 
-  /** Encode one cull pass over every page. False when pass 2's groups are
-   *  not ready yet (no HZB), so the caller can fall back for that frame. */
+  /** Encode one cull pass over every shared page. False when there is
+   *  nothing to do (no shared page) or pass 2's groups are not ready yet (no
+   *  HZB) — the caller's per-model loop then covers those models. */
   encode(pass: GPUComputePassEncoder, pass2: boolean, vp: boolean): boolean {
     const key: PassKey = `${vp ? 'vp' : 'mdi'}${pass2 ? 2 : 1}`;
     const params = this.params[key];
-    if (!params) {
+    if (!params || this.pages.sharedPages.length === 0) {
       return false;
     }
     pass.setPipeline(this.pipelines[key]);
